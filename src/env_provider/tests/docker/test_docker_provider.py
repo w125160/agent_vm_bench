@@ -8,6 +8,7 @@ itself.
 from __future__ import annotations
 
 import logging
+import shlex
 import subprocess
 from threading import Event
 from unittest.mock import Mock
@@ -16,22 +17,40 @@ import pytest
 
 from bench_core.config import KernelConfig
 from env_provider import CommandResult, ProviderConfigError, SandboxInstance, SandboxStatus
-from env_provider.docker import DockerProvider
+from env_provider.docker import (
+    _EXEC_PATH,
+    _NSENTER_BIN,
+    DockerProvider,
+    _cgroup_move,
+    _cgroup_procs_paths,
+    _env_exports,
+    _nsenter_argv,
+)
 from env_provider.docker.config import Config
 from env_provider.docker.schemas import ContainerState
 from env_provider.docker.schemas import ContainerStatus as DockerStatus
 
 # The adapter execs through ``nsenter`` on the container's host pid, so tests
-# assert on ``subprocess.run``. A pid that cannot exist keeps the
-# ``/proc/<pid>/environ`` read on its OSError fallback path, making the
-# expected command line deterministic.
-_FAKE_PID = "not-a-pid"
+# assert on ``subprocess.run``. A pid no kernel can hand out keeps the
+# ``/proc/<pid>`` reads on their OSError fallback path, making the expected
+# command line deterministic (no env prefix, no cgroup move).
+_FAKE_PID = 999_999_999
 
 
 def _nsenter_call(command: str, *, timeout: int | None = None) -> tuple[list[str], dict]:
-    """Expected ``subprocess.run`` args for a nsenter exec of ``command``."""
-    args = ["nsenter", "-t", _FAKE_PID, "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", command]
-    kwargs: dict = {"capture_output": True}
+    """Expected ``subprocess.run`` args for a wrapped nsenter exec of ``command``.
+
+    The adapter runs ``/bin/sh -c "<cgroup move> exec nsenter ..."`` with a
+    minimal environment; the fake pid exposes no cgroup paths and no container
+    env, so the move is empty and the inner command keeps the leading space of
+    an empty env prefix.
+    """
+    inner = " ".join(
+        shlex.quote(a)
+        for a in [_NSENTER_BIN, "-t", str(_FAKE_PID), "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", f" {command}"]
+    )
+    args = ["/bin/sh", "-c", f" exec {inner}"]
+    kwargs: dict = {"capture_output": True, "stdin": subprocess.DEVNULL, "env": {"PATH": _EXEC_PATH}}
     if timeout is not None:
         kwargs["timeout"] = timeout
     return args, kwargs
@@ -337,6 +356,122 @@ class TestExec:
 
         with pytest.raises(TimeoutError, match="timed out"):
             provider.exec(inst, "sleep 5", timeout=0.05)
+
+    def test_exec_resolves_pid_once_per_handle(self, monkeypatch):
+        # pid / env / cgroup are fixed for a running container: a daemon reload
+        # per exec would hand back the latency nsenter saves.
+        state = _make_state(1, status=DockerStatus.PORT_READY)
+        provider, _ = _provider_with({1: state})
+        inst = provider.create_all()[1]
+        self._patch_run(monkeypatch)
+
+        provider.exec(inst, "echo one")
+        provider.exec(inst, "echo two")
+
+        assert state.docker_container.reload.call_count == 1
+
+    def test_exec_reresolves_when_handle_changes(self, monkeypatch):
+        # A recreated container gets a new handle (and a new pid), so the cache
+        # must not be reused for it.
+        state = _make_state(1, status=DockerStatus.PORT_READY)
+        provider, _ = _provider_with({1: state})
+        inst = provider.create_all()[1]
+        self._patch_run(monkeypatch)
+
+        provider.exec(inst, "echo one")
+        state.docker_container = Mock(attrs={"State": {"Pid": _FAKE_PID + 1}})
+        provider.exec(inst, "echo two")
+
+        assert state.docker_container.reload.call_count == 1  # the new handle reloaded once
+
+    def test_exec_raises_when_container_not_running(self, monkeypatch):
+        # A stopped container reports pid 0; nsenter would only fail with an
+        # ordinary non-zero exit, which reads as "command failed" instead of
+        # "sandbox is gone".
+        state = _make_state(1, status=DockerStatus.PORT_READY)
+        state.docker_container.attrs = {"State": {"Pid": 0}}
+        provider, _ = _provider_with({1: state})
+        inst = provider.create_all()[1]
+        self._patch_run(monkeypatch)
+
+        with pytest.raises(RuntimeError, match="is not running"):
+            provider.exec(inst, "ls")
+
+    def test_exec_mode_docker_uses_sdk_exec_run(self, monkeypatch):
+        state = _make_state(1, status=DockerStatus.PORT_READY)
+        exec_run = Mock(return_value=Mock(exit_code=0, output=(b"ok", b"")))
+        state.docker_container.exec_run = exec_run
+        provider, _ = _provider_with({1: state})
+        inst = provider.create_all()[1]
+        monkeypatch.setenv("BENCH_DOCKER_EXEC_MODE", "docker")
+
+        result = provider.exec(inst, "uname -a", timeout=10)
+
+        exec_run.assert_called_once_with(["/bin/sh", "-c", "uname -a"], user="root", demux=True)
+        assert result.stdout == "ok"
+
+    def test_exec_mode_agent_falls_back_to_nsenter(self, monkeypatch):
+        # No python3 / no /bin/sh to start the agent with -> the nsenter path
+        # still serves the call.
+        state = _make_state(1, status=DockerStatus.PORT_READY)
+        provider, _ = _provider_with({1: state})
+        inst = provider.create_all()[1]
+        run = self._patch_run(monkeypatch)
+        monkeypatch.setenv("BENCH_DOCKER_EXEC_MODE", "agent")
+
+        provider.exec(inst, "echo hi")
+
+        args, kwargs = _nsenter_call("echo hi")
+        run.assert_called_once_with(args, **kwargs)
+
+    def test_exec_mode_rejects_unknown(self, monkeypatch):
+        state = _make_state(1, status=DockerStatus.PORT_READY)
+        provider, _ = _provider_with({1: state})
+        inst = provider.create_all()[1]
+        monkeypatch.setenv("BENCH_DOCKER_EXEC_MODE", "bogus")
+
+        with pytest.raises(ValueError, match="BENCH_DOCKER_EXEC_MODE"):
+            provider.exec(inst, "ls")
+
+
+class TestNsenterHelpers:
+    def test_env_exports_quotes_values_and_drops_bad_entries(self):
+        raw = "PATH=/usr/bin\x00MAVEN_OPTS=-Xmx2g -XX:+UseG1GC\x00BAD KEY=x\x00NO_EQUALS\x00EMPTY=\x00"
+        assert _env_exports(raw) == ("export PATH=/usr/bin; export MAVEN_OPTS='-Xmx2g -XX:+UseG1GC'; export EMPTY='';")
+
+    def test_env_exports_handles_quotes_in_value(self):
+        assert _env_exports("MSG=it's here") == "export MSG='it'\"'\"'s here';"
+
+    def test_cgroup_procs_paths_v1(self):
+        text = "8:cpuset,cpu:/docker/abc\n7:memory:/docker/abc\n"
+        assert _cgroup_procs_paths(text) == [
+            "/sys/fs/cgroup/cpuset/docker/abc/cgroup.procs",
+            "/sys/fs/cgroup/cpu/docker/abc/cgroup.procs",
+            "/sys/fs/cgroup/memory/docker/abc/cgroup.procs",
+        ]
+
+    def test_cgroup_procs_paths_v2_unified_hierarchy(self):
+        assert _cgroup_procs_paths("0::/system.slice/docker-abc.scope\n") == [
+            "/sys/fs/cgroup/system.slice/docker-abc.scope/cgroup.procs"
+        ]
+
+    def test_cgroup_procs_paths_skips_malformed_lines(self):
+        assert _cgroup_procs_paths("garbage\n1:cpu\n") == []
+
+    def test_cgroup_move_quotes_paths(self):
+        assert _cgroup_move(["/sys/fs/cgroup/cpu/a b/cgroup.procs"]) == (
+            "echo $$ > '/sys/fs/cgroup/cpu/a b/cgroup.procs' 2>/dev/null;"
+        )
+
+    def test_nsenter_argv_prepends_cgroup_move(self):
+        move = _cgroup_move(["/sys/fs/cgroup/cpu/docker/abc/cgroup.procs"])
+        argv = _nsenter_argv(42, " uname -a", move)
+
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert argv[2] == (
+            "echo $$ > /sys/fs/cgroup/cpu/docker/abc/cgroup.procs 2>/dev/null;"
+            f" exec {_NSENTER_BIN} -t 42 -m -u -i -n -p /bin/sh -c ' uname -a'"
+        )
 
 
 class TestLifecycleHooks:
