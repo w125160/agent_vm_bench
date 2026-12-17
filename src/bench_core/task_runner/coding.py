@@ -255,7 +255,7 @@ def _run_test_suite_verify(
         cmd = (
             f"cd {project_dir} && "
             f"rm -f {xml_path}; "
-            f"{profile.test_suite_cmd} > {log_path} 2>&1; rc=$?; "
+            f"{{ {profile.test_suite_cmd}; }} > {log_path} 2>&1; rc=$?; "
             f"tail -n 40 {log_path}; "
             f"python3 - {ids_b64} {xml_path} <<'PYEOF'\n"
             "import base64, json, os, sys\n"
@@ -382,6 +382,11 @@ def _run_test_suite_verify(
             'exit "$rc"'
         )
 
+    # --- test env: ensure localhost resolves (aenv images ship empty /etc/hosts)
+    cmd = (
+        "grep -q '127.0.0.1 localhost' /etc/hosts 2>/dev/null || " "echo '127.0.0.1 localhost' >> /etc/hosts; "
+    ) + cmd
+
     run_start = time.perf_counter()
     result = provider.exec(inst, cmd, timeout=config.coding_verify_timeout + 60)
     elapsed = time.perf_counter() - run_start
@@ -389,7 +394,7 @@ def _run_test_suite_verify(
         step_times["verify"] = elapsed
     if result.exit_code != 0:
         detail = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
-        return False, detail[:400], False
+        return False, detail[-1200:], False
     logger.info(f"[verify] test suite passed in {elapsed:.1f}s ({len(test_ids)} tests)")
     return True, "", False
 
@@ -1029,7 +1034,7 @@ class CodingRoundRunner(TaskRunner):
 
     def _handle_failure(self, target_file: str, failed_step: str | None, error_detail: str) -> None:
         """Handle failure after metrics are recorded."""
-        logger.error(f"[Sandbox{self.state.index}] File '{target_file}' failed at {failed_step}: {error_detail[:600]}")
+        logger.error(f"[Sandbox{self.state.index}] File '{target_file}' failed at {failed_step}: {error_detail[-800:]}")
         self.consecutive_errors += 1
         if self.consecutive_errors >= 3:
             self.state.is_alive = False
