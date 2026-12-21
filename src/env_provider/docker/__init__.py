@@ -22,12 +22,17 @@ adapter change here.
 """
 from __future__ import annotations
 
+import base64
+import json
 import logging
+import os
 import shlex
+import shutil
 import subprocess
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import Any
 
 from bench_core.config import KernelConfig
 from env_provider import (
@@ -45,6 +50,55 @@ from .schemas import ContainerState
 from .schemas import ContainerStatus as DockerStatus
 
 logger = logging.getLogger(__name__)
+
+# ``nsenter`` replaces ``docker exec``: the SDK -> HTTP API -> daemon -> runc
+# round trip costs ~70ms per call, while ``setns()`` adds <1ms. Exec runs with
+# this minimal environment so host-only variables (LANG, SSH_*) cannot leak
+# into the container, matching ``docker exec`` semantics.
+_EXEC_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Resolved on the host PATH: the exec wrapper itself only gets _EXEC_PATH, so a
+# nsenter outside those directories (e.g. /snap/bin) must still be found.
+_NSENTER_BIN = shutil.which("nsenter") or "nsenter"
+
+# Exec path selector, so the three implementations can be compared on the same
+# run: ``nsenter`` (default), ``docker`` (SDK exec_run, the pre-nsenter
+# baseline) and ``agent`` (one long-lived helper per container).
+_EXEC_MODE_ENV = "BENCH_DOCKER_EXEC_MODE"
+_EXEC_MODES = ("nsenter", "docker", "agent")
+
+# Runs inside the container, started once per container: it already lives in the
+# container's namespaces + cgroup, so every command it spawns inherits both and
+# the host pays no nsenter / shell / cgroup-move per call.
+_AGENT_SRC = """
+import base64, json, subprocess, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("cmd") == "__quit__":
+        break
+    try:
+        p = subprocess.run(["/bin/sh", "-c", req["cmd"]], capture_output=True,
+                           env=req.get("env") or None, stdin=subprocess.DEVNULL,
+                           timeout=req.get("timeout"))
+        resp = {"rc": p.returncode, "timed_out": False,
+                "out": base64.b64encode(p.stdout).decode(),
+                "err": base64.b64encode(p.stderr).decode()}
+    except subprocess.TimeoutExpired:
+        resp = {"rc": -1, "timed_out": True, "out": "", "err": ""}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+
+
+def _exec_mode() -> str:
+    """The selected exec path (see ``_EXEC_MODE_ENV``)."""
+    mode = os.environ.get(_EXEC_MODE_ENV, "nsenter")
+    if mode not in _EXEC_MODES:
+        raise ValueError(f"unknown {_EXEC_MODE_ENV}={mode!r}; expected one of {_EXEC_MODES}")
+    return mode
+
 
 # docker ContainerStatus -> kernel SandboxStatus. docker's PORT_READY /
 # PORT_FAILED are workflow-neutralised to READY / READY_FAILED, mirroring the
@@ -91,6 +145,12 @@ class DockerProvider(EnvironmentProvider):
         self._config = config
         self._stop_event = stop_event
         self._manager: SandboxManager | None = None
+        # container_id -> (handle, pid, env prefix, cgroup move); re-resolved
+        # when the handle changes, so a recreated container never reuses a pid.
+        self._exec_cache: dict[int, tuple[object, int, str, str]] = {}
+        # container_id -> (handle, agent process, lock, container env); the
+        # agent mode's per-container helper.
+        self._agents: dict[int, tuple[object, subprocess.Popen, threading.Lock, dict[str, str]]] = {}
 
     @property
     def manager(self) -> SandboxManager:
@@ -129,6 +189,7 @@ class DockerProvider(EnvironmentProvider):
         return self.manager.check_alive(state)
 
     def cleanup_all(self) -> None:
+        self._close_agents()
         # If the manager was never built (e.g. preflight failed before create),
         # there is nothing to tear down.
         if self._manager is None:
@@ -136,6 +197,7 @@ class DockerProvider(EnvironmentProvider):
         self._manager.cleanup_all()
 
     def cleanup_existing(self) -> int:
+        self._close_agents()
         # Delegate to the manager's list->attach->remove path, which skips the
         # readiness probe (a service-down container must not stall teardown on
         # the 300s port wait).
@@ -187,6 +249,13 @@ class DockerProvider(EnvironmentProvider):
         if state is None or state.docker_container is None:
             raise RuntimeError(f"No Docker handle for sandbox index {inst.index}")
         cmd = self._wrap_command(command, cwd=cwd, env=env)
+        mode = _exec_mode()
+        if mode == "docker":
+            if timeout is None:
+                return self._exec_docker(state, cmd)
+            return self._exec_docker_with_timeout(state, cmd, timeout)
+        if mode == "agent":
+            return self._exec_agent(state, cmd, timeout)
         if timeout is None:
             return self._exec(state, cmd)
         # nsenter exec has a native subprocess timeout; the raised TimeoutError
@@ -242,36 +311,40 @@ class DockerProvider(EnvironmentProvider):
             return f"cd {shlex.quote(cwd)} && {full}"
         return full
 
-    def _exec(self, state: ContainerState, command: str) -> CommandResult:
-        # nsenter bypass: directly enter the container's namespaces via
-        # ``nsenter``, avoiding the ~70ms per-call overhead of ``docker exec``
-        # (Docker SDK -> HTTP API -> daemon -> runc -> namespace entry).
-        # nsenter uses the kernel ``setns()`` syscall, adding <1ms.
-        #
-        # nsenter does NOT inherit the container's environment variables (set
-        # via Dockerfile ``ENV``), so read them from ``/proc/PID/environ`` and
-        # prepend as ``export`` statements. The provider contract is a shell
-        # command line (runners rely on ``cd ... && ...``, heredocs, $(...)),
-        # so wrap it in ``/bin/sh -c``.
+    def _build_argv(self, state: ContainerState, command: str) -> list[str]:
+        """nsenter argv for ``command``; pid / env / cgroup resolve once per handle.
+
+        The host pid, the container environment and its cgroup paths are fixed
+        for a running container, so they are cached per SDK handle -- a daemon
+        reload plus two ``/proc`` reads on every exec would hand back the
+        latency nsenter saves.
+        """
         container = state.docker_container
-        container.reload()
-        pid = container.attrs["State"]["Pid"]
+        cached = self._exec_cache.get(state.container_id)
+        if cached is None or cached[0] is not container:
+            container.reload()
+            pid = container.attrs["State"]["Pid"]
+            if pid <= 0:
+                raise RuntimeError(f"container {state.container_name} is not running (pid={pid})")
+            procs = _container_cgroup_procs(pid)
+            if not procs:
+                logger.warning(
+                    "[docker] no cgroup.procs for %s (pid %s): exec runs in bench-core's cgroup, so the "
+                    "container's cpuset / CPU quota / memory limit do not apply",
+                    state.container_name,
+                    pid,
+                )
+            cached = (container, pid, _container_env_prefix(pid), _cgroup_move(procs))
+            self._exec_cache[state.container_id] = cached
+        _, pid, env_prefix, move = cached
+        return _nsenter_argv(pid, f"{env_prefix} {command}", move)
 
-        # Read container env from /proc/PID/environ (NUL-separated KEY=VAL).
-        # This picks up Dockerfile ENV directives (e.g. PYTHONPATH) that
-        # docker exec would inject automatically but nsenter does not.
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                raw_env = f.read().decode("utf-8", errors="ignore")
-            env_vars = [line for line in raw_env.split("\x00") if line.strip()]
-            env_prefix = " ".join(f"export {line};" for line in env_vars)
-        except OSError:
-            env_prefix = ""
-
-        full_command = f"{env_prefix} {command}".strip()
+    def _exec(self, state: ContainerState, command: str) -> CommandResult:
         proc = subprocess.run(
-            ["nsenter", "-t", str(pid), "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", full_command],
+            self._build_argv(state, command),
             capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": _EXEC_PATH},
         )
         return CommandResult(
             exit_code=proc.returncode,
@@ -280,26 +353,15 @@ class DockerProvider(EnvironmentProvider):
         )
 
     def _exec_with_timeout(self, state: ContainerState, command: str, timeout: int) -> CommandResult:
-        # nsenter version: use subprocess.run's native timeout (SIGKILL on
-        # timeout). The container-side process may keep running (nsenter
-        # cannot interrupt it), same as docker exec.
-        container = state.docker_container
-        container.reload()
-        pid = container.attrs["State"]["Pid"]
-
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                raw_env = f.read().decode("utf-8", errors="ignore")
-            env_vars = [line for line in raw_env.split("\x00") if line.strip()]
-            env_prefix = " ".join(f"export {line};" for line in env_vars)
-        except OSError:
-            env_prefix = ""
-
-        full_command = f"{env_prefix} {command}".strip()
+        # subprocess.run's native timeout SIGKILLs the wrapper; ``exec`` in the
+        # wrapper keeps the pid, so the container-side shell dies with it. Its
+        # own children survive, same as docker exec.
         try:
             proc = subprocess.run(
-                ["nsenter", "-t", str(pid), "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", full_command],
+                self._build_argv(state, command),
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
+                env={"PATH": _EXEC_PATH},
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired:
@@ -309,6 +371,191 @@ class DockerProvider(EnvironmentProvider):
             stdout=_to_text(proc.stdout),
             stderr=_to_text(proc.stderr),
         )
+
+    # ------------------------------------------------------------ baseline / agent
+    def _exec_docker(self, state: ContainerState, command: str) -> CommandResult:
+        """The pre-nsenter path: SDK ``exec_run`` (kept as the baseline)."""
+        result = state.docker_container.exec_run(["/bin/sh", "-c", command], user="root", demux=True)
+        output = result.output
+        if output is None:
+            stdout, stderr = "", ""
+        else:
+            stdout, stderr = output  # type: ignore[assignment]
+        return CommandResult(
+            exit_code=result.exit_code,
+            stdout=_to_text(stdout),
+            stderr=_to_text(stderr),
+        )
+
+    def _exec_docker_with_timeout(self, state: ContainerState, command: str, timeout: int) -> CommandResult:
+        box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                box["result"] = self._exec_docker(state, command)
+            except Exception as exc:  # noqa: BLE001 - surfaced to the caller below
+                box["error"] = exc
+
+        worker = threading.Thread(target=_worker, daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            raise TimeoutError(f"docker exec timed out after {timeout}s: {command[:80]}")
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    def _agent_for(self, state: ContainerState) -> tuple[subprocess.Popen, threading.Lock, dict[str, str]]:
+        """The container's long-lived agent, started on first use."""
+        entry = self._agents.get(state.container_id)
+        if entry is not None and entry[0] is state.docker_container and entry[1].poll() is None:
+            return entry[1], entry[2], entry[3]
+
+        container = state.docker_container
+        container.reload()
+        pid = container.attrs["State"]["Pid"]
+        if pid <= 0:
+            raise RuntimeError(f"container {state.container_name} is not running (pid={pid})")
+        move = _cgroup_move(_container_cgroup_procs(pid))
+        inner = [_NSENTER_BIN, "-t", str(pid), "-m", "-u", "-i", "-n", "-p", "python3", "-u", "-c", _AGENT_SRC]
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", move + " exec " + " ".join(shlex.quote(a) for a in inner)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env={"PATH": _EXEC_PATH},
+        )
+        env = _container_env(pid)
+        lock = threading.Lock()
+        entry = (container, proc, lock, env)
+        self._agents[state.container_id] = entry
+        return proc, lock, env
+
+    def _exec_agent(self, state: ContainerState, command: str, timeout: int | None) -> CommandResult:
+        try:
+            proc, lock, env = self._agent_for(state)
+        except Exception as exc:  # noqa: BLE001 - agent unavailable -> nsenter path
+            logger.warning("[docker] agent unavailable (%s); falling back to nsenter", exc)
+            if timeout is None:
+                return self._exec(state, command)
+            return self._exec_with_timeout(state, command, timeout)
+
+        with lock:
+            proc.stdin.write(json.dumps({"cmd": command, "env": env, "timeout": timeout}) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+        if not line:
+            self._agents.pop(state.container_id, None)
+            raise RuntimeError(f"docker agent for {state.container_name} closed unexpectedly")
+        resp = json.loads(line)
+        if resp.get("timed_out"):
+            raise TimeoutError(f"agent exec timed out after {timeout}s: {command[:80]}")
+        return CommandResult(
+            exit_code=resp["rc"],
+            stdout=_to_text(base64.b64decode(resp["out"])),
+            stderr=_to_text(base64.b64decode(resp["err"])),
+        )
+
+    def _close_agents(self) -> None:
+        for _, proc, _, _ in self._agents.values():
+            try:
+                proc.stdin.write(json.dumps({"cmd": "__quit__"}) + "\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+            except OSError:
+                pass
+            proc.wait(timeout=10)
+        self._agents.clear()
+
+
+def _env_exports(raw_env: str) -> str:
+    """``export`` statements for a NUL-separated ``KEY=VALUE`` environment.
+
+    Values are shell-quoted (image ENV such as Java's ``MAVEN_OPTS`` holds
+    spaces) and non-identifier keys are dropped, so one odd entry cannot break
+    every command.
+    """
+    exports = []
+    for line in raw_env.split("\x00"):
+        key, sep, value = line.partition("=")
+        if sep and key.isidentifier():
+            exports.append(f"export {key}={shlex.quote(value)};")
+    return " ".join(exports)
+
+
+def _container_env_prefix(pid: int) -> str:
+    """The container's image ENV as ``export`` statements (``""`` when unreadable)."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return _env_exports(f.read().decode("utf-8", errors="ignore"))
+    except OSError:
+        return ""
+
+
+def _container_env(pid: int) -> dict[str, str]:
+    """The container's image ENV as a dict (``{}`` when unreadable)."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw_env = f.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return {}
+    env = {}
+    for line in raw_env.split("\x00"):
+        key, sep, value = line.partition("=")
+        if sep and key.isidentifier():
+            env[key] = value
+    return env
+
+
+def _cgroup_procs_paths(cgroup_text: str) -> list[str]:
+    """``cgroup.procs`` paths named by ``/proc/<pid>/cgroup`` content.
+
+    v1 lines carry a controller list (``8:cpuset:/docker/abc``); v2 is the
+    unified hierarchy with an empty controller field (``0::/system.slice/x``).
+    """
+    paths: list[str] = []
+    for line in cgroup_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        rel = parts[2].lstrip("/")
+        for ctrl in parts[1].split(",") if parts[1] else [""]:
+            base = f"/sys/fs/cgroup/{ctrl}/{rel}" if ctrl else f"/sys/fs/cgroup/{rel}"
+            path = f"{base}/cgroup.procs"
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _container_cgroup_procs(pid: int) -> list[str]:
+    """The container's cgroup.procs paths that exist on this host (host view)."""
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return []
+    return [path for path in _cgroup_procs_paths(text) if os.path.exists(path)]
+
+
+def _cgroup_move(procs: list[str]) -> str:
+    """Shell snippet moving the current pid into the container's cgroups."""
+    return "".join(f"echo $$ > {shlex.quote(p)} 2>/dev/null;" for p in procs)
+
+
+def _nsenter_argv(pid: int, full_command: str, move: str) -> list[str]:
+    """``/bin/sh -c "<cgroup move> exec nsenter ... /bin/sh -c <command>"``.
+
+    nsenter switches namespaces but not cgroup membership, so without ``move``
+    the command runs in bench-core's cgroup and ignores the container's cpuset,
+    CPU quota and memory limit. The shell exists only for that move; ``exec``
+    keeps the pid, so a subprocess timeout kills the real command. The provider
+    contract is a shell command line (runners rely on ``cd ... && ...``,
+    heredocs, $(...)), so the command itself is wrapped in ``/bin/sh -c``.
+    """
+    nsenter = [_NSENTER_BIN, "-t", str(pid), "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", full_command]
+    return ["/bin/sh", "-c", move + " exec " + " ".join(shlex.quote(a) for a in nsenter)]
 
 
 def from_config(kernel_config: KernelConfig, config: Config, stop_event: threading.Event) -> DockerProvider:
