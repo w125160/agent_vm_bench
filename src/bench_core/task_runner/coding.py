@@ -151,6 +151,42 @@ def _build_multi_edit_command(project_dir: str, target_file: str, edits: list[di
     )
 
 
+def _ensure_localhost(provider: EnvironmentProvider, inst: SandboxInstance, timeout: int = 30) -> None:
+    """Make ``localhost`` resolve inside the sandbox -- one exec per sandbox.
+
+    aenv images ship an empty ``/etc/hosts``, so a verify that opens a loopback
+    socket (Maven surefire, ``go test``, ``npx tsx``) fails before it can report
+    anything. Both loopback families are appended: the JVM and node prefer IPv6,
+    so an IPv4-only entry still leaves them unable to resolve ``localhost``.
+
+    This is a separate exec on purpose. The entries used to be prefixed to the
+    test-suite verify command, which forked an extra ``grep`` inside the timed
+    verify window (``step_times["verify"]``) on every round -- and the ad-hoc
+    smoke verify never got them at all. Out here it costs one untimed exec, and
+    every verify path is covered.
+
+    Idempotent twice over: a line is appended only when ``grep -q`` misses it,
+    and a per-sandbox flag keeps this to a single exec however many verifies a
+    run performs. The flag lives on the instance object, not in a module-level
+    id set, so it dies with the sandbox -- an id reused by a later run must not
+    skip the injection.
+
+    Never fatal: a read-only or missing ``/etc/hosts`` must not turn a healthy
+    verify into a failed round, so a non-zero exit is logged at debug level and
+    the verify proceeds.
+    """
+    if getattr(inst, "_coding_localhost_ready", False):
+        return
+    inst._coding_localhost_ready = True  # set before the exec: one attempt per sandbox
+    cmd = (
+        "grep -q '127.0.0.1 localhost' /etc/hosts 2>/dev/null || echo '127.0.0.1 localhost' >> /etc/hosts; "
+        "grep -q '::1 localhost' /etc/hosts 2>/dev/null || echo '::1 localhost' >> /etc/hosts"
+    )
+    result = provider.exec(inst, cmd, timeout=timeout)
+    if result.exit_code != 0:
+        logger.debug(f"[localhost] /etc/hosts injection failed: {(result.stderr or '').strip()[:200]}")
+
+
 def _run_test_suite_verify(
     provider: EnvironmentProvider,
     inst: SandboxInstance,
@@ -198,6 +234,8 @@ def _run_test_suite_verify(
     Returns None when the pair declares no tests (caller falls back to the
     smoke-script verify used by the other languages).
     """
+    _ensure_localhost(provider, inst)  # untimed, once per sandbox
+
     test_ids: list[str] = []
     for key in ("fail_to_pass", "pass_to_pass"):
         raw = pair.get(key)
@@ -382,11 +420,6 @@ def _run_test_suite_verify(
             'exit "$rc"'
         )
 
-    # --- test env: ensure localhost resolves (aenv images ship empty /etc/hosts)
-    cmd = (
-        "grep -q '127.0.0.1 localhost' /etc/hosts 2>/dev/null || " "echo '127.0.0.1 localhost' >> /etc/hosts; "
-    ) + cmd
-
     run_start = time.perf_counter()
     result = provider.exec(inst, cmd, timeout=config.coding_verify_timeout + 60)
     elapsed = time.perf_counter() - run_start
@@ -442,6 +475,10 @@ def _run_verify(
     pair declared `verify: compile_only` (no assertable edit semantics) -- the N-chain
     still runs (generic health checks), honestly labeled.
     """
+    # Ahead of both verify paths below; the suite path calls it again for its
+    # direct callers, and the per-sandbox flag makes that second call a no-op.
+    _ensure_localhost(provider, inst)
+
     profile = get_coding_profile(config.coding_language)
     compile_only = str(pair.get("verify", "")).lower() == "compile_only"
 
@@ -500,10 +537,13 @@ def _run_verify(
         step_times["verify"] = time.perf_counter() - run_start
     if result.exit_code != 0:
         error_parts = [f"verify failed: exit_code={result.exit_code}"]
+        # Tail, not head: the head of a verify log is the command echo and build
+        # preamble, the failure that explains the exit code is at the end (the
+        # same slice the suite path keeps for its detail).
         if result.stderr:
-            error_parts.append(f"stderr={result.stderr[:800]}")
+            error_parts.append(f"stderr={result.stderr[-800:]}")
         if result.stdout:
-            error_parts.append(f"stdout={result.stdout[:800]}")
+            error_parts.append(f"stdout={result.stdout[-800:]}")
         return False, " | ".join(error_parts), False
     return True, "", compile_only
 
@@ -997,7 +1037,8 @@ class CodingRoundRunner(TaskRunner):
             else:
                 return "unknown", f"operation timed out: {error_str[:400]}"
         else:
-            return "exception", f"exception: {error_str[:800]}"
+            # Tail: the head is the wrapper's own message, the cause is at the end.
+            return "exception", f"exception: {error_str[-800:]}"
 
     def _record_metrics(
         self,
